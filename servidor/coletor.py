@@ -36,6 +36,8 @@ MQTT_HOST = os.getenv("MQTT_HOST")
 MQTT_PORT = int(os.getenv("MQTT_PORT"))
 MQTT_TOPIC = os.getenv("MQTT_TOPIC")
 MQTT_CLIENT_ID = os.getenv("MQTT_CLIENT_ID")
+MQTT_USER = os.getenv("MQTT_USER")
+MQTT_PASSWORD = os.getenv("MQTT_PASSWORD")
 
 # Configuracoes PostgreSQL
 DB_HOST = os.getenv("DB_HOST")
@@ -44,6 +46,15 @@ DB_NAME = os.getenv("DB_NAME")
 DB_USER = os.getenv("DB_USER")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 
+# ==================================================
+# CONTROLE DOS ESTADOS DOS SENSORES
+# ==================================================
+
+estados_sensores = {
+    "sensor1": None,
+    "sensor2": None,
+    "sensor3": None
+}
 
 # ==================================================
 # FUNCAO PARA VALIDAR OS DADOS RECEBIDOS
@@ -142,19 +153,57 @@ def preparar_registros(dados):
 
     return registros
 
-
 # ==================================================
-# FUNCAO PARA ARMAZENAR DADOS NO POSTGRESQL
+# FUNCAO PARA CARREGAR OS ESTADOS DOS SENSORES
 # ==================================================
 
-def salvar_registros(conexao, registros):
+def carregar_estados_sensores(conexao):
 
     try:
 
-        # Criar cursor para executar comandos SQL
         with conexao.cursor() as cursor:
 
-            # Inserir os registros dos tres sensores
+            cursor.execute(
+                """
+                SELECT DISTINCT ON (sensor)
+                    sensor,
+                    ocupado
+                FROM leituras_sensores
+                ORDER BY sensor, data_hora DESC, id DESC;
+                """
+            )
+
+            resultados = cursor.fetchall()
+
+        for sensor, ocupado in resultados:
+
+            estados_sensores[sensor] = ocupado
+
+        print("Estados anteriores recuperados do PostgreSQL!")
+
+        for sensor, estado in estados_sensores.items():
+
+            print(f"{sensor}: {estado}")
+
+    except Exception as erro:
+
+        print("Erro ao recuperar estados dos sensores:")
+        print(erro)
+
+        raise
+
+
+# ==================================================
+# FUNCAO PARA ARMAZENAR LEITURAS E EVENTOS
+# ==================================================
+
+def salvar_registros(conexao, registros, eventos):
+
+    try:
+
+        with conexao.cursor() as cursor:
+
+            # Armazena as leituras dos tres sensores
             cursor.executemany(
                 """
                 INSERT INTO leituras_sensores
@@ -174,16 +223,35 @@ def salvar_registros(conexao, registros):
                 ]
             )
 
-        # Confirmar a transacao
+            # Registra somente as novas ocupacoes
+            if eventos:
+
+                cursor.executemany(
+                    """
+                    INSERT INTO eventos_ocupacao
+                    (sensor, data_hora)
+                    VALUES (%s, %s)
+                    """,
+                    [
+                        (
+                            evento["sensor"],
+                            evento["data_hora"]
+                        )
+                        for evento in eventos
+                    ]
+                )
+
         conexao.commit()
 
-        print("Registros armazenados no PostgreSQL!")
+        print("Leituras armazenadas no PostgreSQL!")
+
+        if eventos:
+            print(f"Novas ocupacoes registradas: {len(eventos)}")
 
         return True
 
     except Exception as erro:
 
-        # Desfazer a transacao em caso de erro
         conexao.rollback()
 
         print("Erro ao armazenar dados no PostgreSQL:")
@@ -215,6 +283,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
 # CALLBACK DE RECEBIMENTO DE MENSAGENS
 # ==================================================
 
+
 def on_message(client, userdata, message):
 
     # Converte os bytes recebidos em texto
@@ -241,41 +310,68 @@ def on_message(client, userdata, message):
     # Prepara os dados para armazenamento no PostgreSQL
     registros = preparar_registros(dados)
 
-    print("\nRegistros preparados para o banco de dados:")
+    # Lista de novas ocupacoes detectadas
+    eventos = []
 
+    # Compara o estado anterior com o estado atual
     for registro in registros:
-        print(registro)
 
-    # Armazenar registros no PostgreSQL
-    salvar_registros(conexao, registros)
+        sensor = registro["sensor"]
 
-    # Exibe informacoes gerais
-    print("\n===================================")
-    print("        MENSAGEM RECEBIDA")
-    print("===================================")
+        estado_anterior = estados_sensores[sensor]
+        estado_atual = registro["ocupado"]
 
-    print(f"Topico: {message.topic}")
-    print(f"Dispositivo: {dados['dispositivo']}")
-    print(f"Projeto: {dados['projeto']}")
+        # Detecta a transicao de livre para ocupado
+        if estado_anterior == 0 and estado_atual == 1:
 
-    # Acessa os dados dos tres sensores
-    sensores = dados["sensores"]
+            evento = {
+                "sensor": sensor,
+                "data_hora": registro["data_hora"]
+            }
 
-    for nome_sensor, informacoes in sensores.items():
+            eventos.append(evento)
 
-        distancia = informacoes["distancia_cm"]
-        ocupado = informacoes["ocupado"]
+            print(f"Nova ocupacao detectada em {sensor}!")
 
-        if ocupado == 1:
-            estado = "OCUPADO"
-        else:
-            estado = "LIVRE"
+    # Armazena leituras e eventos no PostgreSQL
+    sucesso = salvar_registros(conexao, registros, eventos)
 
-        print(f"\n{nome_sensor.upper()}")
-        print(f"Distancia: {distancia} cm")
-        print(f"Estado: {estado}")
+    # Atualiza os estados somente se o banco confirmou a gravacao
+    if sucesso:
 
-    print("===================================")
+        for registro in registros:
+
+            sensor = registro["sensor"]
+
+            estados_sensores[sensor] = registro["ocupado"]
+
+        # Exibe informacoes gerais
+        print("\n===================================")
+        print("        MENSAGEM RECEBIDA")
+        print("===================================")
+
+        print(f"Topico: {message.topic}")
+        print(f"Dispositivo: {dados['dispositivo']}")
+        print(f"Projeto: {dados['projeto']}")
+
+        # Acessa os dados dos tres sensores
+        sensores = dados["sensores"]
+
+        for nome_sensor, informacoes in sensores.items():
+
+            distancia = informacoes["distancia_cm"]
+            ocupado = informacoes["ocupado"]
+
+            if ocupado == 1:
+                estado = "OCUPADO"
+            else:
+                estado = "LIVRE"
+
+            print(f"\n{nome_sensor.upper()}")
+            print(f"Distancia: {distancia} cm")
+            print(f"Estado: {estado}")
+
+        print("===================================")
 
 
 # ==================================================
@@ -304,6 +400,9 @@ conexao = psycopg.connect(
 
 print("Conectado ao PostgreSQL com sucesso!")
 
+# Recupera os ultimos estados conhecidos dos sensores
+carregar_estados_sensores(conexao)
+
 # ==================================================
 # CONFIGURACAO DO CLIENTE MQTT
 # ==================================================
@@ -312,6 +411,12 @@ cliente = mqtt.Client(
     callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
     client_id=MQTT_CLIENT_ID,
     protocol=mqtt.MQTTv311
+)
+
+# Configura autenticacao MQTT
+cliente.username_pw_set(
+    username=MQTT_USER,
+    password=MQTT_PASSWORD
 )
 
 cliente.on_connect = on_connect
